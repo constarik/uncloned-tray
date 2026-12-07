@@ -1,5 +1,10 @@
 # =====================================================================
-#  unclonedtray.py  --  UnclonedTray-Py  v0.2.2
+#  unclonedtray.py  --  UnclonedTray-Py  v0.2.3
+#  v0.2.3: the copy that brings the tray back after an installer closed it
+#          is started through Task Scheduler (task "<name>-Respawn"), not
+#          as a child process: on 2 Dec 2026 a Claude update stopped the
+#          tray and its child copy together and nothing came back; the
+#          child process stays as the fallback if the task cannot be made
 #  v0.2.2: example break_reminder.py ships in python\modules\ (off until
 #          ticked), modules\README.txt says how to add one; Modules menu
 #          item "How to add a module" opens MODULES.md
@@ -90,7 +95,7 @@ import threading
 from ctypes import wintypes
 
 APP_NAME = "UnclonedTray-Py"
-VERSION  = "0.2.2"
+VERSION  = "0.2.3"
 CONTACT  = "constr+tray@gmail.com"     # bug reports and feedback
 
 API_VERSION     = 1                    # plugin API; a module must declare the same
@@ -1485,6 +1490,97 @@ CLOSE_DELAY_MS  = 2000      # own exit after the close request, if no WM_ENDSESS
 _RESPAWNED = False
 
 
+RESPAWN_TASK = APP_NAME + "-Respawn"
+
+_RESPAWN_TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Starts %s again after an installer closed it. Made by the tray itself; safe to delete.</Description>
+  </RegistrationInfo>
+  <Triggers />
+  <Principals>
+    <Principal id="Author">
+      <UserId>%s</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>Parallel</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>%s</Arguments>
+      <WorkingDirectory>%s</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def _respawn_by_task(script):
+    """Start the waiting copy through Task Scheduler. It is then no child of
+    the tray and in no job of whoever started the tray, so what stops or
+    kills the tray cannot take the copy along. The task has no trigger: it
+    is registered and run at once (the copy itself does the waiting; a
+    registration trigger got the copy interrupted in a test). No time limit
+    and parallel runs allowed, because the tray it starts stays its running
+    instance. True when the task was started."""
+    from xml.sax.saxutils import escape
+    user = os.environ.get("USERNAME", "")
+    if os.environ.get("USERDOMAIN"):
+        user = "%s\\%s" % (os.environ["USERDOMAIN"], user)
+    xml = _RESPAWN_TASK_XML % (
+        escape(APP_NAME), escape(user), escape(sys.executable),
+        escape('"%s" --respawn %d' % (script, RESPAWN_DELAY_S)),
+        escape(os.path.dirname(script)))
+    path = os.path.join(os.environ.get("TEMP") or os.path.dirname(script),
+                        RESPAWN_TASK + ".xml")
+    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                       "System32", "schtasks.exe")
+    def schtasks(*args):
+        return subprocess.run([exe] + list(args),
+                              creationflags=0x08000000,       # CREATE_NO_WINDOW
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=3)
+    try:
+        with open(path, "w", encoding="utf-16") as f:
+            f.write(xml)
+        r = schtasks("/Create", "/TN", RESPAWN_TASK, "/XML", path, "/F")
+        if r.returncode == 0:
+            r = schtasks("/Run", "/TN", RESPAWN_TASK)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("respawn task failed: %s" % e)
+        return False
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    if r.returncode != 0:
+        log("respawn task failed (rc %d): %s"
+            % (r.returncode, r.stdout.decode("mbcs", "replace").strip()[:200]))
+        return False
+    return True
+
+
 def spawn_respawn():
     """An installer is closing the tray: leave a detached copy that waits and
     then starts normally (it has no window meanwhile, so it is not closed)."""
@@ -1492,6 +1588,10 @@ def spawn_respawn():
     if _RESPAWNED:
         return
     script = os.path.abspath(__file__)
+    if _respawn_by_task(script):            # preferred: outlives the tray's job
+        _RESPAWNED = True
+        log("respawn scheduled in %d s (task %s)" % (RESPAWN_DELAY_S, RESPAWN_TASK))
+        return
     cmd = [sys.executable, script, "--respawn", str(RESPAWN_DELAY_S)]
     base = 0x00000008 | 0x00000200          # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     for flags in (base | 0x01000000, base):  # first with CREATE_BREAKAWAY_FROM_JOB
